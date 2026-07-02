@@ -1,72 +1,119 @@
-from flask import Flask, render_template_string, jsonify
+from flask import Flask, jsonify
 import yfinance as yf
 import pandas as pd
 import numpy as np
+import logging
+import time
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 app = Flask(__name__)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 TICKERS = ['QBTS','QUBT','RGTI','CWAN','ENVX','IBIT','EZBC','EOSE','PLTR','NVDA',
            'LUMN','SNOW','DG','DLTR','UTEN','DIS','FITB','MLGO','AMPX','CABA',
            'IREN','HUMA','MSOX','ONDS','VTGN']
 
+MARKET_TZ = ZoneInfo("America/New_York")
+SESSION_SECONDS = 6.5 * 3600  # 9:30 to 16:00 ET
+
+CACHE_TTL = 180  # seconds; protects against Yahoo rate limits on rapid refreshes
+_cache = {"payload": None, "ts": 0.0}
+
+
 def calc_rsi(closes, period=14):
+    """Wilder-smoothed RSI, matching what brokerages and TradingView display."""
     deltas = np.diff(closes)
-    gains = np.where(deltas > 0, deltas, 0)
-    losses = np.where(deltas < 0, -deltas, 0)
-    avg_gain = np.mean(gains[-period:])
-    avg_loss = np.mean(losses[-period:])
+    if len(deltas) < period:
+        return None
+    gains = np.where(deltas > 0, deltas, 0.0)
+    losses = np.where(deltas < 0, -deltas, 0.0)
+    avg_gain = np.mean(gains[:period])
+    avg_loss = np.mean(losses[:period])
+    for i in range(period, len(deltas)):
+        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
+        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
+    if avg_gain == 0 and avg_loss == 0:
+        return 50.0
     if avg_loss == 0:
-        return 100
+        return 100.0
     rs = avg_gain / avg_loss
     return round(100 - (100 / (1 + rs)), 1)
 
-def analyze_ticker(ticker):
+
+def session_fraction(last_bar_ts):
+    """Fraction of the regular session elapsed, if the last bar is today's live
+    bar during market hours. Returns 1.0 for completed bars."""
+    now = datetime.now(MARKET_TZ)
+    bar_date = last_bar_ts.date()
+    if bar_date != now.date():
+        return 1.0
+    session_open = now.replace(hour=9, minute=30, second=0, microsecond=0)
+    session_close = now.replace(hour=16, minute=0, second=0, microsecond=0)
+    if now <= session_open or now >= session_close:
+        return 1.0
+    frac = (now - session_open).total_seconds() / SESSION_SECONDS
+    # Clamp so the first minutes of the session don't produce absurd multipliers
+    return max(frac, 0.1)
+
+
+def analyze_ticker(ticker, hist):
     try:
-        t = yf.Ticker(ticker)
-        hist = t.history(period="3mo")
-        if len(hist) < 20:
+        if len(hist) < 22:
+            logging.warning("%s: only %d bars of history, skipping", ticker, len(hist))
             return None
         closes = hist['Close'].values
-        volumes = hist['Volume'].values
+        volumes = np.nan_to_num(hist['Volume'].values)
 
         price = closes[-1]
         prev = closes[-2]
         change = ((price - prev) / prev) * 100
 
-        vol_today = volumes[-1]
-        avg_vol = np.mean(volumes[-20:])
+        # Pro-rate today's partial volume when running intraday, and keep the
+        # partial bar out of the 20-day average so the ratio compares like-for-like
+        frac = session_fraction(hist.index[-1])
+        partial_day = frac < 1.0
+        vol_today = volumes[-1] / frac
+        vol_base = volumes[:-1] if partial_day else volumes
+        avg_vol = np.mean(vol_base[-20:])
         vol_ratio = vol_today / avg_vol if avg_vol > 0 else 1
 
         rsi = calc_rsi(closes)
+        if rsi is None:
+            return None
 
         sma20 = np.mean(closes[-20:])
         above_sma = price > sma20
         sma_gap = ((price - sma20) / sma20) * 100
 
-        mom5 = ((closes[-1] - closes[-6]) / closes[-6]) * 100 if len(closes) >= 6 else 0
-        mom20 = ((closes[-1] - closes[-21]) / closes[-21]) * 100 if len(closes) >= 21 else 0
+        mom5 = ((closes[-1] - closes[-6]) / closes[-6]) * 100
+        mom20 = ((closes[-1] - closes[-21]) / closes[-21]) * 100
 
-        # Scoring
+        # Scoring (max 105, clamped to 100):
+        #   RSI 25 · volume 25 · SMA20 15 · 5d momentum 20 · 20d trend 15 · day move 5
         score = 0
-        if 50 <= rsi <= 70: score += 30
-        elif 70 < rsi <= 80: score += 15
-        elif 40 <= rsi < 50: score += 10
+        if 50 <= rsi <= 70: score += 25
+        elif 70 < rsi <= 80: score += 12
+        elif 40 <= rsi < 50: score += 8
 
         if vol_ratio >= 2: score += 25
         elif vol_ratio >= 1.5: score += 18
         elif vol_ratio >= 1.2: score += 10
-        elif vol_ratio >= 0.8: score += 5
+        elif vol_ratio < 0.8: score -= 5  # dead volume is a negative for momentum
 
-        if above_sma: score += 20
+        if above_sma: score += 15
 
-        if mom5 > 5: score += 25
-        elif mom5 > 2: score += 18
-        elif mom5 > 0: score += 10
-        elif mom5 > -2: score += 3
+        if mom5 > 5: score += 20
+        elif mom5 > 2: score += 14
+        elif mom5 > 0: score += 8
+        elif mom5 > -2: score += 2
 
-        if change > 2: score += 10
-        elif change > 0.5: score += 5
+        if mom20 > 10: score += 15
+        elif mom20 > 5: score += 10
+        elif mom20 > 0: score += 5
+        elif mom20 < -5: score -= 5
+
+        if change > 2: score += 5
         elif change < -2: score -= 5
 
         score = min(100, max(0, round(score)))
@@ -90,8 +137,38 @@ def analyze_ticker(ticker):
             "signal": signal,
             "sig_class": sig_class
         }
-    except Exception as e:
+    except Exception:
+        logging.exception("%s: analysis failed", ticker)
         return None
+
+
+def scan_all():
+    raw = yf.download(TICKERS, period="3mo", group_by="ticker",
+                      auto_adjust=True, threads=True, progress=False)
+    results, failed = [], []
+    last_bar = None
+    for ticker in TICKERS:
+        try:
+            hist = raw[ticker].dropna(subset=["Close"])
+        except KeyError:
+            logging.warning("%s: no data returned", ticker)
+            failed.append(ticker)
+            continue
+        if hist.empty:
+            logging.warning("%s: empty history", ticker)
+            failed.append(ticker)
+            continue
+        d = analyze_ticker(ticker, hist)
+        if d:
+            results.append(d)
+            bar_date = hist.index[-1].date()
+            if last_bar is None or bar_date > last_bar:
+                last_bar = bar_date
+        else:
+            failed.append(ticker)
+    results.sort(key=lambda x: x['score'], reverse=True)
+    return results, failed, last_bar.isoformat() if last_bar else None
+
 
 HTML = """<!DOCTYPE html>
 <html>
@@ -133,6 +210,7 @@ HTML = """<!DOCTYPE html>
   .loading { text-align: center; padding: 3rem; color: #3d4558; font-size: 13px; }
   .sma-up { color: #1D9E75; }
   .sma-dn { color: #D85A30; }
+  .warn { color: #EF9F27; }
 </style>
 </head>
 <body>
@@ -143,6 +221,7 @@ HTML = """<!DOCTYPE html>
   <button class="active" onclick="setSort('score',this)">Score</button>
   <button onclick="setSort('change',this)">Day %</button>
   <button onclick="setSort('mom5',this)">5d Mom</button>
+  <button onclick="setSort('mom20',this)">20d Mom</button>
   <button onclick="setSort('vol_ratio',this)">Volume</button>
   <button onclick="setSort('rsi',this)">RSI</button>
   <label style="margin-left:12px">Filter:</label>
@@ -171,15 +250,17 @@ function scoreColor(s) {
 
 function setSort(key, el) {
   sortKey = key;
-  document.querySelectorAll('.controls button:not(#refresh)').forEach(b => b.classList.remove('active'));
-  el.classList.add('active');
+  document.querySelectorAll('.controls button:not(#refresh):not(#export-btn)').forEach(b => b.classList.remove('active'));
+  if (el && el.tagName === 'BUTTON') el.classList.add('active');
   render();
 }
 
 function render() {
   const filter = document.getElementById('filter').value;
   let d = data.filter(x => filter === 'all' || x.sig_class === filter);
-  d.sort((a,b) => b[sortKey] - a[sortKey]);
+  d.sort((a,b) => typeof a[sortKey] === 'string'
+    ? a[sortKey].localeCompare(b[sortKey])
+    : b[sortKey] - a[sortKey]);
 
   if (!d.length) {
     document.getElementById('table-wrap').innerHTML = '<div class="loading">No stocks match this filter.</div>';
@@ -232,6 +313,8 @@ function momentumSummary(d) {
   const parts = [];
   if (d.mom5 > 3) parts.push(`up ${d.mom5.toFixed(1)}% in 5 days`);
   else if (d.mom5 < -3) parts.push(`down ${Math.abs(d.mom5).toFixed(1)}% in 5 days`);
+  if (d.mom20 > 5) parts.push(`up ${d.mom20.toFixed(1)}% over 20 days`);
+  else if (d.mom20 < -5) parts.push(`down ${Math.abs(d.mom20).toFixed(1)}% over 20 days`);
   if (d.rsi >= 50 && d.rsi <= 70) parts.push(`RSI in momentum sweet spot (${d.rsi})`);
   else if (d.rsi > 70) parts.push(`RSI overbought at ${d.rsi} — watch for pullback`);
   else parts.push(`RSI at ${d.rsi}`);
@@ -304,7 +387,7 @@ function exportPDF() {
   <div style="margin-bottom:28px;border-bottom:2px solid #111;padding-bottom:16px;">
     <div style="font-size:11px;color:#888;letter-spacing:0.1em;font-weight:600;">MOMENTUM SCANNER</div>
     <div style="font-size:20px;font-weight:700;margin-top:4px;">Top 3 Picks — ${dateStr}</div>
-    <div style="font-size:12px;color:#888;margin-top:4px;">Generated at ${timeStr} · Scored on RSI, volume, 5d momentum, SMA20</div>
+    <div style="font-size:12px;color:#888;margin-top:4px;">Generated at ${timeStr} · Scored on RSI, volume, 5d &amp; 20d momentum, SMA20</div>
   </div>
   ${cards}
   <div style="font-size:10px;color:#bbb;text-align:center;margin-top:24px;">For informational purposes only. Not financial advice.</div>
@@ -324,7 +407,11 @@ async function loadData() {
     const j = await r.json();
     data = j.data;
     const now = new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
-    document.getElementById('status').textContent = `Updated ${now} — ${data.length} stocks loaded`;
+    let status = `Updated ${now} — ${data.length} stocks loaded`;
+    if (j.cached) status += ' (cached)';
+    if (j.last_bar) status += ` · Last bar: ${j.last_bar}`;
+    document.getElementById('status').innerHTML = status +
+      (j.failed && j.failed.length ? ` · <span class="warn">${j.failed.length} failed: ${j.failed.join(', ')}</span>` : '');
     document.getElementById('refresh').textContent = '↻ Refresh';
     render();
   } catch(e) {
@@ -338,19 +425,31 @@ loadData();
 </body>
 </html>"""
 
+
 @app.route('/')
 def index():
-    return render_template_string(HTML)
+    return HTML
+
 
 @app.route('/api/scan')
 def scan():
-    results = []
-    for ticker in TICKERS:
-        d = analyze_ticker(ticker)
-        if d:
-            results.append(d)
-    results.sort(key=lambda x: x['score'], reverse=True)
-    return jsonify({"data": results, "updated": datetime.now().isoformat()})
+    now = time.time()
+    if _cache["payload"] is not None and now - _cache["ts"] < CACHE_TTL:
+        payload = dict(_cache["payload"])
+        payload["cached"] = True
+        return jsonify(payload)
+    results, failed, last_bar = scan_all()
+    payload = {
+        "data": results,
+        "failed": failed,
+        "last_bar": last_bar,
+        "updated": datetime.now().isoformat(),
+        "cached": False
+    }
+    _cache["payload"] = payload
+    _cache["ts"] = now
+    return jsonify(payload)
+
 
 if __name__ == '__main__':
     print("\n🚀 Momentum Scanner running!")
